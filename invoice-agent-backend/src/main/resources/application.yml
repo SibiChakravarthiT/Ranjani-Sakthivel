@@ -3,6 +3,9 @@ server:
 spring:
   application.name: invoice-agent
   profiles.default: dev
+  http:
+    client:
+      factory: simple
   datasource:
     url: ${DB_URL:jdbc:h2:file:./data/invoices;AUTO_SERVER=TRUE}
     username: ${DB_USER:sa}
@@ -16,10 +19,15 @@ spring:
       max-request-size: ${INVOICE_MAX_PAYLOAD:10MB}
   jackson:
     deserialization.fail-on-unknown-properties: false
+  ai:
+    anthropic:
+      api-key: ${CLAUDE_API_KEY:disabled}
+      timeout: ${CLAUDE_TIMEOUT:30s}
+      chat:
+        model: claude-haiku-4-5-20251001
 invoice:
   ai:
     provider: ${INVOICE_AI_PROVIDER:none}
-    timeout: ${CLAUDE_TIMEOUT:30s}
   parser:
     strategy: ${INVOICE_PARSER_STRATEGY:auto}
     max-payload-bytes: ${INVOICE_MAX_PAYLOAD_BYTES:10485760}

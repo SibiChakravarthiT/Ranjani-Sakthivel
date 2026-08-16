@@ -62,6 +62,7 @@ public class SecurityConfig {
                         .requestMatchers("/actuator/health").permitAll()
                         .requestMatchers(HttpMethod.OPTIONS, "/**").permitAll()
                         .requestMatchers("/h2-console/**").permitAll()
+                        .requestMatchers("/swagger-ui/**", "/swagger-ui.html", "/v3/api-docs/**").permitAll()
                         .requestMatchers("/api/invoices/reviews/pending", "/api/invoices/*/review")
                         .hasRole("APPROVER")
                         .requestMatchers("/api/invoices/**", "/api/auth/me").authenticated()

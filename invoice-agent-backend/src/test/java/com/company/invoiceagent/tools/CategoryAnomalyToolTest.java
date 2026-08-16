@@ -4,10 +4,12 @@ import com.company.invoiceagent.ai.AiClient;
 import com.company.invoiceagent.ai.AiClient.AiRequest;
 import com.company.invoiceagent.ai.AiClient.AiResult;
 import com.company.invoiceagent.config.BusinessRulesProperties;
+import com.company.invoiceagent.config.PromptProperties;
 import com.company.invoiceagent.model.PipelineResult.CategoryAssessment;
 import com.company.invoiceagent.model.Invoice;
 import com.company.invoiceagent.persistence.VendorCategory;
 import com.company.invoiceagent.persistence.VendorCategoryRepository;
+import com.company.invoiceagent.service.PromptTemplateService;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -38,7 +40,8 @@ class CategoryAnomalyToolTest {
         rules.setMinOccurrencesForConfidentAnomalyCheck(3);
         rules.setAnomalyConfidenceThreshold(0.75);
         rules.setFallbackCategories(List.of("OFFICE_SUPPLIES", "SOFTWARE"));
-        tool = new CategoryAnomalyTool(ai, new ObjectMapper(), history, rules);
+        tool = new CategoryAnomalyTool(ai, new ObjectMapper(), history, rules,
+                new PromptTemplateService(new PromptProperties()));
     }
 
     private Invoice invoiceFor(String vendor) {

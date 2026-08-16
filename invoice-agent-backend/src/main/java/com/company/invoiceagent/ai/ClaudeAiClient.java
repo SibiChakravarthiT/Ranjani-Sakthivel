@@ -2,139 +2,77 @@ package com.company.invoiceagent.ai;
 
 import com.company.invoiceagent.ai.AiClient.AiRequest;
 import com.company.invoiceagent.ai.AiClient.AiResult;
-import com.company.invoiceagent.config.AiProperties;
 import com.company.invoiceagent.exception.ToolExecutionException;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.ai.chat.client.ChatClient;
+import org.springframework.ai.content.Media;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
-import org.springframework.http.MediaType;
+import org.springframework.core.io.ByteArrayResource;
 import org.springframework.stereotype.Component;
+import org.springframework.util.MimeType;
+import org.springframework.util.MimeTypeUtils;
 import org.springframework.web.client.HttpClientErrorException;
-import org.springframework.web.client.RestClient;
 
-import java.util.ArrayList;
-import java.util.List;
-import java.util.Map;
+import java.util.Base64;
 
 /**
- * {@link AiClient} implementation that calls Anthropic's Claude Messages API. Sends a prompt,
- * with an optional image attachment, and returns the raw text response; callers are
- * responsible for interpreting that response. This bean is only created when
- * {@code invoice.ai.provider=claude}; otherwise {@link DisabledAiClient} is used.
+ * {@link AiClient} implementation that calls Anthropic's Claude models via Spring AI's
+ * {@link ChatClient}. Sends a prompt, with an optional image attachment, and returns the
+ * raw text response; callers are responsible for interpreting that response. This bean is
+ * only created when {@code invoice.ai.provider=claude}; otherwise {@link DisabledAiClient}
+ * is used. Connection settings (model, API key, timeout) are configured under
+ * {@code spring.ai.anthropic.*} and resolved by Spring AI's auto-configuration.
  */
 @Component
 @ConditionalOnProperty(name = "invoice.ai.provider", havingValue = "claude")
 public class ClaudeAiClient implements AiClient {
     private static final Logger logger = LoggerFactory.getLogger(ClaudeAiClient.class);
 
-    private final RestClient client;
-    private final AiProperties properties;
-    private final String apiKey;
+    private final ChatClient chatClient;
 
-    public ClaudeAiClient(RestClient.Builder builder, AiProperties properties, ObjectMapper objectMapper) {
-        this.properties = properties;
-        this.apiKey = resolveApiKey(properties);
-        this.client = builder.baseUrl(properties.getClaudeBaseUrl()).build();
-        logger.info("Claude API initialized with model: {}", properties.getClaudeModel());
-    }
-
-    /**
-     * Resolves the Claude API key from the {@code invoice.ai.claude-api-key} property, falling
-     * back to the {@code CLAUDE_API_KEY} environment variable. The property takes precedence
-     * when both are set. Fails fast at startup so a missing key is caught immediately.
-     *
-     * @throws IllegalStateException if no key is configured in either location
-     */
-    private String resolveApiKey(AiProperties properties) {
-        String keyFromProperty = properties.getClaudeApiKey();
-        String keyFromEnv = System.getenv("CLAUDE_API_KEY");
-        boolean propertyIsSet = keyFromProperty != null && !keyFromProperty.isBlank();
-
-        String resolved = propertyIsSet ? keyFromProperty : keyFromEnv;
-        if (resolved == null || resolved.isBlank()) {
-            logger.error("CLAUDE_API_KEY not found! Spring property 'invoice.ai.claude-api-key' is {}, "
-                            + "environment variable 'CLAUDE_API_KEY' is {}.",
-                    propertyIsSet ? "set" : "not set",
-                    keyFromEnv == null ? "not set" : "set");
-            throw new IllegalStateException(
-                    "CLAUDE_API_KEY is required when invoice.ai.provider=claude. "
-                            + "Set via: (1) environment variable CLAUDE_API_KEY, or (2) invoice.ai.claude-api-key property");
-        }
-        return resolved;
+    public ClaudeAiClient(ChatClient.Builder chatClientBuilder) {
+        this.chatClient = chatClientBuilder.build();
+        logger.info("Claude API initialized via Spring AI");
     }
 
     /**
      * {@inheritDoc}
      *
-     * @throws ToolExecutionException if the Claude API call fails or returns an error
+     * @throws ToolExecutionException if the Claude API call fails or returns no content
      */
     @Override
     public AiResult complete(AiRequest request) {
-        Map<String, Object> requestBody = buildRequestBody(request);
         try {
-            JsonNode response = callMessagesApi(requestBody);
-            return readTextFromResponse(response);
+            String untrusted = request.untrustedContent() == null ? "" : request.untrustedContent();
+            String userText = "<UNTRUSTED_INVOICE>\n" + untrusted + "\n</UNTRUSTED_INVOICE>";
+
+            var promptSpec = chatClient.prompt()
+                    .system(request.systemInstruction())
+                    .user(user -> {
+                        user.text(userText);
+                        if (request.base64Data() != null && !request.base64Data().isBlank()) {
+                            MimeType mimeType = toClaudeMediaType(request.mimeType());
+                            byte[] imageBytes = Base64.getDecoder().decode(request.base64Data());
+                            user.media(new Media(mimeType, new ByteArrayResource(imageBytes)));
+                        }
+                    });
+
+            String text = promptSpec.call().content();
+            if (text == null || text.isBlank()) {
+                logger.error("Claude returned no text content.");
+                throw new IllegalStateException("Claude returned no text content");
+            }
+            return new AiResult(text);
+        } catch (ToolExecutionException ex) {
+            throw ex;
         } catch (Exception ex) {
             throw handleFailure(ex);
         }
     }
 
-    /** Builds the Claude Messages API request body from the prompt text and optional image. */
-    private Map<String, Object> buildRequestBody(AiRequest request) {
-        List<Map<String, Object>> content = new ArrayList<>();
-        String untrusted = request.untrustedContent() == null ? "" : request.untrustedContent();
-        content.add(Map.of(
-                "type", "text",
-                "text", request.systemInstruction() + "\n\n<UNTRUSTED_INVOICE>\n" + untrusted + "\n</UNTRUSTED_INVOICE>"));
-
-        if (request.base64Data() != null && !request.base64Data().isBlank()) {
-            content.add(Map.of(
-                    "type", "image",
-                    "source", Map.of(
-                            "type", "base64",
-                            "media_type", toClaudeMediaType(request.mimeType()),
-                            "data", request.base64Data())));
-        }
-
-        return Map.of(
-                "model", properties.getClaudeModel(),
-                "max_tokens", 8192,
-                "messages", List.of(Map.of("role", "user", "content", content)));
-    }
-
-    private JsonNode callMessagesApi(Map<String, Object> requestBody) {
-        logger.debug("Calling Claude API with model: {} at {}", properties.getClaudeModel(), properties.getClaudeBaseUrl());
-        JsonNode response = client.post()
-                .uri("/messages")
-                .header("x-api-key", apiKey)
-                .header("anthropic-version", "2023-06-01")
-                .contentType(MediaType.APPLICATION_JSON)
-                .body(requestBody)
-                .retrieve()
-                .body(JsonNode.class);
-
-        if (response.has("error")) {
-            String errorMessage = response.path("error").path("message").asText("Unknown error");
-            String errorType = response.path("error").path("type").asText("UNKNOWN");
-            logger.error("Claude API error [{}]: {}", errorType, errorMessage);
-            throw new ToolExecutionException("ClaudeAiClient", "Claude API error: " + errorMessage);
-        }
-        return response;
-    }
-
-    private AiResult readTextFromResponse(JsonNode response) {
-        String text = response.path("content").path(0).path("text").asText();
-        if (text.isBlank()) {
-            logger.error("Claude returned no text content. Full response: {}", response);
-            throw new IllegalStateException("Claude returned no text content");
-        }
-        return new AiResult(text);
-    }
-
     /**
-     * Normalizes any failure from {@link #callMessagesApi} into a {@link ToolExecutionException},
+     * Normalizes any failure from the Claude call into a {@link ToolExecutionException},
      * logging the HTTP status when available since 401/403 responses typically indicate an
      * invalid or revoked API key.
      */
@@ -146,7 +84,7 @@ public class ClaudeAiClient implements AiClient {
                     "AI request failed: 403 Forbidden - Invalid API key or billing issue.", ex);
         }
         if (ex instanceof HttpClientErrorException.Unauthorized) {
-            logger.error("Claude API returned 401 Unauthorized - verify CLAUDE_API_KEY is set correctly.");
+            logger.error("Claude API returned 401 Unauthorized - verify spring.ai.anthropic.api-key is set correctly.");
             return new ToolExecutionException("ClaudeAiClient",
                     "AI request failed: 401 Unauthorized - Invalid API key.", ex);
         }
@@ -154,16 +92,16 @@ public class ClaudeAiClient implements AiClient {
         return new ToolExecutionException("ClaudeAiClient", "AI request failed: " + ex.getMessage(), ex);
     }
 
-    private String toClaudeMediaType(String mimeType) {
+    private MimeType toClaudeMediaType(String mimeType) {
         if (mimeType == null || mimeType.isBlank()) {
-            return "image/png";
+            return MimeTypeUtils.IMAGE_PNG;
         }
         String normalized = mimeType.toLowerCase().trim();
         return switch (normalized) {
-            case "image/jpeg", "image/jpg" -> "image/jpeg";
-            case "image/png" -> "image/png";
-            case "image/webp" -> "image/webp";
-            default -> normalized.startsWith("image/") ? normalized : "image/png";
+            case "image/jpeg", "image/jpg" -> MimeTypeUtils.IMAGE_JPEG;
+            case "image/png" -> MimeTypeUtils.IMAGE_PNG;
+            case "image/webp" -> MimeTypeUtils.parseMimeType("image/webp");
+            default -> normalized.startsWith("image/") ? MimeTypeUtils.parseMimeType(normalized) : MimeTypeUtils.IMAGE_PNG;
         };
     }
 }
